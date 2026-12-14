@@ -99,9 +99,77 @@ class WorkflowTests(TestCase):
         post_url = reverse('blog:post_detail', args=(self.post.pk,))
         self.assertEqual(self.client.get(post_url).status_code, 404)
         self.client.force_login(self.user)
-        self.assertContains(self.client.get(post_url), self.post.title)
         profile_url = reverse('blog:profile', args=(self.user.username,))
-        self.assertContains(self.client.get(profile_url), self.post.title)
+        for url in (post_url, profile_url):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertContains(response, self.post.title)
+                self.assertContains(response, 'Без категории')
+                self.assertNotContains(response, 'href="/category//"')
+
+    def test_author_can_save_publish_and_unpublish_draft(self):
+        self.client.force_login(self.user)
+        create_url = reverse('blog:create_post')
+        form = self.client.get(create_url).context['form']
+        self.assertTrue(form['is_published'].value())
+        data = {
+            'title': 'Draft publication',
+            'text': 'Draft text',
+            'category': self.category.pk,
+            'pub_date': timezone.now().isoformat(),
+        }
+        response = self.client.post(create_url, data)
+        profile_url = reverse('blog:profile', args=(self.user.username,))
+        self.assertRedirects(response, profile_url)
+        draft = Post.objects.get(title=data['title'])
+        self.assertFalse(draft.is_published)
+        self.assertEqual(draft.author, self.user)
+
+        post_url = reverse('blog:post_detail', args=(draft.pk,))
+        edit_url = reverse('blog:edit_post', args=(draft.pk,))
+        visitor = Client()
+        for url in (post_url, profile_url):
+            self.assertContains(self.client.get(url), draft.title)
+        self.assertEqual(visitor.get(post_url).status_code, 404)
+        self.assertNotContains(visitor.get(profile_url), draft.title)
+        self.assertNotContains(visitor.get(reverse('blog:index')), draft.title)
+
+        response = self.client.post(edit_url, {**data, 'is_published': 'on'})
+        self.assertRedirects(response, post_url)
+        draft.refresh_from_db()
+        self.assertTrue(draft.is_published)
+        self.assertContains(visitor.get(post_url), draft.title)
+        self.assertContains(visitor.get(reverse('blog:index')), draft.title)
+        self.assertContains(
+            visitor.get(post_url), 'href="/category/category/"',
+        )
+
+        response = self.client.post(edit_url, data)
+        self.assertRedirects(response, post_url)
+        draft.refresh_from_db()
+        self.assertFalse(draft.is_published)
+        self.assertEqual(visitor.get(post_url).status_code, 404)
+        self.assertNotContains(visitor.get(reverse('blog:index')), draft.title)
+
+    def test_other_user_cannot_change_publication_status(self):
+        self.client.force_login(self.other)
+        edit_url = reverse('blog:edit_post', args=(self.post.pk,))
+        for status in (True, False):
+            with self.subTest(is_published=status):
+                self.post.is_published = status
+                self.post.save()
+                data = {
+                    'title': self.post.title,
+                    'text': self.post.text,
+                    'category': self.category.pk,
+                    'pub_date': self.post.pub_date.isoformat(),
+                }
+                if not status:
+                    data['is_published'] = 'on'
+                response = self.client.post(edit_url, data)
+                self.assertEqual(response.status_code, 302)
+                self.post.refresh_from_db()
+                self.assertEqual(self.post.is_published, status)
 
     def test_comment_cannot_be_changed_through_another_posts_url(self):
         comment = Comment.objects.create(
